@@ -95,3 +95,57 @@ def test_default_probe_retires_once_the_checkout_moves_past_the_boot_revision(tm
     start_code_skew_watchdog(moved, update_probe=lambda: False, fence=fence,
                              poll_s=0.01, max_polls=4).join(timeout=5)
     assert moved.should_exit is True
+
+
+class TestSystemdRetirement:
+    """A systemd-managed serve retires itself so ``Restart=`` reloads the new code."""
+
+    def test_always_policy_retires_with_exit_zero(self):
+        from hermes_cli.serve_ownership import ServeOwnership
+
+        ownership = ServeOwnership(
+            kind="systemd", unit="hermes-serve.service", scope="system", restart_policy="always")
+        server = _Server()
+        start_code_skew_watchdog(
+            server, skew_fn=lambda: _SKEW, update_probe=lambda: False, fence=_Fence(idle=True),
+            poll_s=0.01, max_polls=4, ownership=ownership).join(timeout=5)
+        assert server.should_exit is True
+        assert server.retire_exit_code == 0
+
+    def test_on_failure_policy_retires_nonzero(self):
+        from hermes_cli.serve_ownership import ServeOwnership
+
+        ownership = ServeOwnership(
+            kind="systemd", unit="hermes-serve.service", scope="system", restart_policy="on-failure")
+        server = _Server()
+        start_code_skew_watchdog(
+            server, skew_fn=lambda: _SKEW, update_probe=lambda: False, fence=_Fence(idle=True),
+            poll_s=0.01, max_polls=4, ownership=ownership).join(timeout=5)
+        assert server.should_exit is True
+        assert server.retire_exit_code == 75
+
+    def test_busy_fence_keeps_the_process_up(self):
+        """AC3: an in-flight turn blocks retirement even when the code is stale."""
+        from hermes_cli.serve_ownership import ServeOwnership
+
+        ownership = ServeOwnership(
+            kind="systemd", unit="hermes-serve.service", scope="system", restart_policy="always")
+        server = _Server()
+        start_code_skew_watchdog(
+            server, skew_fn=lambda: _SKEW, update_probe=lambda: False, fence=_Fence(idle=False),
+            poll_s=0.01, max_polls=4, ownership=ownership).join(timeout=5)
+        assert server.should_exit is False
+        assert not hasattr(server, "retire_exit_code")
+
+    def test_retirement_reason_names_unit_and_revisions(self):
+        from hermes_cli.serve_ownership import ServeOwnership
+        from hermes_cli.web_server_skew_exit import _retirement_reason
+
+        ownership = ServeOwnership(
+            kind="systemd", unit="hermes-serve.service", scope="system", restart_policy="always")
+        reason = _retirement_reason(ownership, "aaaaaaaaaa", "bbbbbbbbbb")
+        assert "aaaaaaaaaa" in reason
+        assert "bbbbbbbbbb" in reason
+        assert "hermes-serve.service" in reason
+        assert "systemd" in reason.lower()
+        assert "always" in reason

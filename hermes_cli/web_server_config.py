@@ -609,8 +609,30 @@ def _dashboard_skew_restart_hint() -> str:
     dashboard and Desktop-owned ``hermes serve``; naming a systemd unit would mislead
     macOS/launchd hosts and Desktop SSH backends.
 
+    A systemd-owned serve IS named by its unit, but only when ownership is proven for THIS
+    process (its live ``MainPID``), never guessed from the cgroup's slice. The auto-retirement
+    watchdog usually reloads it first; this hint covers the brief refusal window and the
+    ``Restart=no`` unit that cannot self-retire.
+
     See #97046.
     """
+    try:
+        from hermes_cli.serve_ownership import ownership
+
+        owned = ownership()
+    except Exception:  # health: allow BLE001 -- a hint must never break the guard
+        _log.debug("serve ownership lookup failed", exc_info=True)
+        owned = None
+    if owned is not None and owned.kind == "systemd" and owned.unit:
+        return (
+            f"restart the {owned.unit} unit to load the new code ({owned.restart_hint()}); "
+            "the backend retires itself automatically once no work is in flight"
+        )
+    if owned is not None and owned.kind in ("desktop", "ssh"):
+        return (
+            "restart the Desktop-owned backend to load the new code "
+            "(use Restart backend in Hermes Desktop, or quit and reopen the app)"
+        )
     if os.environ.get("HERMES_SERVE_HEADLESS") == "1":
         return (
             "restart the Desktop-owned backend to load the new code "

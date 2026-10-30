@@ -1179,16 +1179,23 @@ def _on_server_started(
         except (TypeError, ValueError):
             grace = DEFAULT_IDLE_GRACE_S
         start_idle_watchdog(server, app.state.ssh_isolated_clients, grace_s=grace)
-    if getattr(app.state, "ssh_isolated_clients", None) is not None or is_desktop_owned_backend():
-        # The host's updater never restarts this backend (SSH-isolated: only the remote Desktop
-        # client holds its token and owner nonce, #91668/#101626; Desktop-owned local serve:
-        # the updater defers to the app's ledger-verified restart and the backend otherwise
-        # outlives the handoff, #99859), so it retires itself (between turns) when the install
+    # Resolve ownership ONCE here: the Desktop/SSH/systemd probes run subprocesses and the result
+    # is cached for the guard and the retirement watchdog. A manually-started serve resolves to
+    # "manual" and must NOT arm the watchdog — nothing would bring it back after the exit.
+    from hermes_cli.serve_ownership import detect_serve_ownership
+
+    _ownership = detect_serve_ownership(ssh_isolated=getattr(app.state, "ssh_isolated_clients", None) is not None)
+    app.state.serve_ownership = _ownership
+    if _ownership.retires_itself:
+        # A supervisor will reload this backend after it exits: Desktop's ledger-verified restart
+        # (local serve, #99859), the remote Desktop client's reconnect respawn (SSH-isolated,
+        # #91668/#101626), or systemd's ``Restart=`` policy (unit-owned serve). The host's updater
+        # never restarts these backends, so each retires itself (between turns) when the install
         # moves on. The retirement fence closes admission process-wide before the exit, so a
-        # connected Desktop just sees its next request reconnect-respawn the backend on new code.
+        # connected client just sees its next request reconnect-respawn the backend on new code.
         from hermes_cli.web_server_skew_exit import start_code_skew_watchdog
 
-        start_code_skew_watchdog(server)
+        start_code_skew_watchdog(server, ownership=_ownership)
     if getattr(app.state, "ssh_isolated_clients", None) is not None and ssh_lock_path and _SSH_OWNER_NONCE:
         # A reconnect that cannot prove this pid is its own drops the lock without signalling us
         # and spawns a new nonce (#132034); retire (between turns) once the lock names that spawn.
@@ -1303,7 +1310,7 @@ def _windows_serve_loop_factory(config):
     return factory
 
 
-def _run_serve(serve, config, host: str, port: int) -> None:
+def _run_serve(serve, config, host: str, port: int, server=None) -> None:
     """Drive ``serve()`` on the loop uvicorn expects.
 
     POSIX keeps ``asyncio.run`` (already a SelectorEventLoop / uvloop). On
@@ -1311,6 +1318,11 @@ def _run_serve(serve, config, host: str, port: int) -> None:
     binds a socket that never accepts (#50641), so mirror uvicorn's own runner +
     loop factory there (hand-installed selector policy for uvicorn < 0.36).
     Ctrl+C -> clean return; probe-to-bind port race -> sentinel + exit code.
+
+    ``server`` (the uvicorn server) carries ``retire_exit_code`` when a retirement
+    watchdog ended the process on purpose: a ``Restart=on-failure`` unit needs a
+    non-zero exit to reload the backend, so translate the graceful shutdown into
+    that code after uvicorn has finished its own teardown.
     """
     runner = asyncio.run
     runner_kwargs: dict = {}
@@ -1345,6 +1357,13 @@ def _run_serve(serve, config, host: str, port: int) -> None:
             _report_port_in_use(host, port)
             raise SystemExit(PORT_IN_USE_EXIT_CODE) from None
         raise
+    # A retirement watchdog shut this backend down on purpose (stale code after an update).
+    # ``Restart=on-failure`` units only reload on a non-zero exit, so surface the requested code
+    # now that uvicorn's graceful shutdown (WAL checkpoint, flush handlers) has completed.
+    retire_code = getattr(server, "retire_exit_code", None) if server is not None else None
+    if retire_code is not None:
+        _log.warning("retiring backend on stale code: exit %s", retire_code)
+        raise SystemExit(retire_code)
 
 
 def start_server(
@@ -1467,4 +1486,4 @@ def start_server(
             if server.started:
                 await server.shutdown()
 
-    _run_serve(_serve, config, host, port)
+    _run_serve(_serve, config, host, port, server)
