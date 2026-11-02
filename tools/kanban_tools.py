@@ -1180,6 +1180,37 @@ def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
         return session_key
 
 
+def _notify_fallback_target() -> Optional[dict[str, Any]]:
+    """Config-declared notify destination for channel-less callers.
+
+    Dispatcher-spawned workers and cron runs have no session channel, so without a
+    fallback their cards are never subscribed and every blocked/completed event is
+    delivered to nobody — cards then sit for days until someone opens the board.
+    ``kanban.notify_fallback`` ({platform, chat_id, thread_id?, chat_type?, user_id?})
+    gives those transitions a real destination."""
+    try:
+        raw = cfg_get(load_config(), "kanban", "notify_fallback", default=None)
+    except Exception:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    platform = str(raw.get("platform") or "").strip()
+    chat_id = str(raw.get("chat_id") or "").strip()
+    if not platform or not chat_id:
+        return None
+    return dict(
+        platform=platform,
+        chat_id=chat_id,
+        chat_type=(str(raw.get("chat_type") or "").strip() or None),
+        thread_id=(str(raw.get("thread_id") or "").strip() or None),
+        user_id=(str(raw.get("user_id") or "").strip() or None),
+        user_id_alt=None,
+        notifier_profile=(str(raw.get("notifier_profile") or "").strip() or None),
+        delivery_mode="notify",
+        delivery_metadata=None,
+    )
+
+
 def _resolve_notify_target() -> Optional[dict[str, Any]]:
     """``kanban_db.add_notify_sub`` kwargs for the calling session, or None (CLI/cron/tests).
     Gateway sessions: ``HERMES_SESSION_PLATFORM``/``CHAT_ID`` ContextVars. TUI/desktop:
@@ -1191,7 +1222,7 @@ def _resolve_notify_target() -> Optional[dict[str, Any]]:
     if not platform or not chat_id:
         session_key = env("HERMES_SESSION_KEY", "") or os.environ.get("HERMES_SESSION_KEY", "")
         if not session_key:
-            return None
+            return _notify_fallback_target()
         platform, chat_id = "tui", session_key
     chat_type = env("HERMES_SESSION_CHAT_TYPE", "") or None
     thread_id = env("HERMES_SESSION_THREAD_ID", "") or None

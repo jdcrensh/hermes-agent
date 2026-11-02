@@ -70,14 +70,28 @@ def build_kanban_stop_nudge(
 ) -> Optional[str]:
     """Synthetic follow-up when a kanban worker exits without a terminal tool; ``None`` when
     the guard should not fire (not a kanban worker, already completed/blocked, budget exhausted)."""
-    if (
-        not kanban_stop_nudge_enabled()
-        or attempts >= max_attempts
-        or session_called_kanban_terminal(messages)
-    ):
+    # Terminal call already made → the worker is safe to stop.
+    if session_called_kanban_terminal(messages):
+        return None
+    # Guard disabled or not a kanban worker → no policy.
+    if not kanban_stop_nudge_enabled():
         return None
 
     tid = (task_id or os.environ.get("HERMES_KANBAN_TASK") or "").strip() or "this task"
+
+    # Budget exhausted WITHOUT a terminal call → do NOT return None (that lets the worker
+    # exit clean and the dispatcher record a silent protocol violation). Issue one final,
+    # mandatory block instruction so the model gets an explicit last chance; if it still
+    # refuses, the resulting protocol violation is a genuine model failure, not a silent give-up.
+    if attempts >= max_attempts:
+        return (
+            "[System: You have failed to call a terminal board tool and your nudge budget "
+            "is exhausted. This is the FINAL attempt. You MUST call "
+            "`kanban_block(reason=...)` immediately to mark this task as blocked — or "
+            "`kanban_complete(summary=...)` if the work is genuinely done. Do NOT end your "
+            "turn without a terminal board tool. If you do not, the task will be recorded as a "
+            "protocol violation and require manual intervention.]"
+        )
     # The transcript is the status source: this text is only reached when the session made no
     # handoff call, so it never tells a worker to close a card it already sent to review.
     return (

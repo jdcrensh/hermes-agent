@@ -935,7 +935,7 @@ def _error_fingerprint(error_text: str) -> str:
 # The budget is a violation-only STREAK (``_protocol_violation_streak``),
 # independent of ``consecutive_failures``: other failure kinds neither consume
 # nor extend it. Per-task ``max_retries`` overrides it.
-_PROTOCOL_VIOLATION_FAILURE_LIMIT = 3
+_PROTOCOL_VIOLATION_FAILURE_LIMIT = 1
 
 # Closed runs to walk when counting the streak; it trips at a handful anyway.
 _PROTOCOL_VIOLATION_SCAN_LIMIT = 50
@@ -2353,6 +2353,78 @@ def _resolve_default_assignee(default_assignee: Optional[str]) -> Optional[str]:
 # The dispatch lock has been released here. Fire the tick observer strictly OUTSIDE the single-writer
 # critical section (#56066 sweeper finding / #64231 disposition): a slow subscriber must never extend the
 # lock hold and stall a sibling dispatcher's tick.
+_SCHEDULED_UNTIL_RE = re.compile(
+    r"SCHEDULED_UNTIL=(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:?\d{2})?)"
+)
+
+
+def _parse_scheduled_until(text: Optional[str]) -> Optional[float]:
+    """Epoch seconds from a ``SCHEDULED_UNTIL=<ISO8601>`` marker, or None."""
+    if not text:
+        return None
+    match = _SCHEDULED_UNTIL_RE.search(str(text))
+    if not match:
+        return None
+    raw = match.group(1).replace(" ", "T")
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        from datetime import datetime, timezone
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.timestamp()
+
+
+def promote_due_scheduled(conn: sqlite3.Connection, *, now: Optional[float] = None) -> int:
+    """Return parked ``scheduled`` cards to their resumable phase once due.
+
+    ``kanban_schedule`` only parks a card — its schema says plainly that it does not
+    create a timer — and nothing in the dispatcher woke those cards, so a card parked
+    for a due time waited for a human forever. Four cards sat 80-313 hours that way.
+    Cards with no parseable ``SCHEDULED_UNTIL`` marker stay parked: releasing those is
+    an orchestrator decision, not a timer's.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    now = time.time() if now is None else now
+    promoted = 0
+    try:
+        rows = conn.execute("SELECT id FROM tasks WHERE status = 'scheduled' ORDER BY id").fetchall()
+    except sqlite3.Error:
+        return 0
+    for row in rows:
+        tid = row[0] if isinstance(row, (tuple, list)) else row["id"]
+        marker: Optional[float] = None
+        try:
+            run = conn.execute(
+                "SELECT summary FROM task_runs WHERE task_id = ? ORDER BY started_at DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            if run:
+                marker = _parse_scheduled_until(run[0] if isinstance(run, (tuple, list)) else run["summary"])
+            if marker is None:
+                ev = conn.execute(
+                    "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled' "
+                    "ORDER BY id DESC LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if ev:
+                    marker = _parse_scheduled_until(str(ev[0] if isinstance(ev, (tuple, list)) else ev["payload"]))
+        except sqlite3.Error:
+            continue
+        if marker is None or marker > now:
+            continue
+        try:
+            if _kb.unblock_task(conn, tid):
+                promoted += 1
+        except Exception:
+            continue
+    return promoted
+
+
 def _dispatch_once_locked(
     conn: sqlite3.Connection,
     *,
@@ -2378,6 +2450,12 @@ def _dispatch_once_locked(
         conn, result, stale_timeout_seconds=stale_timeout_seconds,
         failure_limit=failure_limit, reconcile_orphans=reconcile_orphans, board=board,
     )
+    # Wake cards parked for a due time (SCHEDULED_UNTIL marker on the last run's summary).
+    # kanban_schedule creates no timer, so without this sweep those cards wait for a human.
+    try:
+        result.promoted += promote_due_scheduled(conn)
+    except Exception:
+        pass
     may_spawn, spawn_budget = _tick_spawn_budget(
         conn, result, max_spawn=max_spawn, max_in_progress=max_in_progress, board=board,
     )
