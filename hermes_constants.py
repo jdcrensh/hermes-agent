@@ -443,12 +443,30 @@ def clear_named_profile_deleted(profile_home: str | Path) -> None:
 
 
 def assert_named_profile_home_live(path: str | Path) -> None:
-    """Refuse missing or tombstoned named profile homes."""
+    """Refuse missing, tombstoned, or identity-less named profile homes.
+
+    The third case is the ghost-resurrection door: ``ensure_hermes_home`` seeds a full skeleton
+    (``SOUL.md``, ``.env``, ``config.yaml``) into whatever ``HERMES_HOME`` names, and that seeding
+    is itself what grants identity -- so an existing stray dir under ``profiles/`` (a report dir, a
+    fixture, a bare ``mkdir``) became enumerable and servable the moment any caller loaded config
+    under it. Bootstrapping is for the default home and for ``profile create``'s hidden staging
+    dir (hidden names never resolve to a named profile here); an existing visible profile dir must
+    already carry a marker. ``FileNotFoundError`` is kept for every refusal so ``OSError`` callers
+    keep their existing handling.
+    """
     home = named_profile_home(path)
-    if home is not None and (named_profile_is_deleted(home) or not home.exists()):
+    if home is None:
+        return
+    if named_profile_is_deleted(home) or not home.exists():
         raise FileNotFoundError(
             f"Named profile home does not exist: {home}. "
             "Create the profile explicitly before using it."
+        )
+    if not named_profile_has_identity(home):
+        raise FileNotFoundError(
+            f"Named profile home carries no profile identity file: {home}. "
+            "Refusing to bootstrap a stray directory into a profile. "
+            "Create it with 'hermes profile create <name>', or move that directory away."
         )
 
 
