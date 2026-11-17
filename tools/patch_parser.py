@@ -293,9 +293,10 @@ def _written(result: Any, diff: str, path: str, read_sha256: Optional[str]) -> A
 
 def _unified_diff(path: str, old: str, new: Optional[str]) -> str:
     """Unified diff ``a/path`` -> ``b/path`` (``new=None`` = deletion, ``/dev/null``)."""
-    return ''.join(difflib.unified_diff(
+    from tools.secret_redaction import redact_secret_values
+    return redact_secret_values(''.join(difflib.unified_diff(
         old.splitlines(keepends=True), [] if new is None else new.splitlines(keepends=True),
-        fromfile=f"a/{path}", tofile="/dev/null" if new is None else f"b/{path}"))
+        fromfile=f"a/{path}", tofile="/dev/null" if new is None else f"b/{path}")))
 
 
 def apply_v4a_operations(operations: list[PatchOperation], file_ops: Any) -> PatchResult:
