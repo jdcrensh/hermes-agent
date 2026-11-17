@@ -172,3 +172,60 @@ def test_diff_hunk_with_bare_delimiter_line_survives():
     diff = ops._unified_diff(old, new, "repro.env")
     assert "-C=3" in diff and "+C=4" in diff
     assert "PASSWORD=" in diff
+
+
+# --- t_f92d7e27: the mask must not eat ordinary code -------------------------
+
+def test_ordinary_code_keywords_are_not_credential_names():
+    """A keyword buried in an identifier is code, not a credential name.
+
+    Every line here is taken from a real patch whose diff came back mangled
+    (``monkeypatch: <REDACTED>``), so a worker could not read what had changed.
+    """
+    for line in (
+        '     return list(reversed(sorted(runs, key=lambda r: _task_field(r, "id", 0))))',
+        "+    kanban_home: Path, monkeypatch: pytest.MonkeyPatch,",
+        "+    keymap = {",
+        " KANBAN_ENV_KEYS: tuple[str, ...] = (",
+        '_OBSERVATION_KEYS = ("oom_kill_observed", "death_signal", "death_evidence")',
+        "_NI_SECTION_KEYS = {",
+        "_runtime_platform_keys: set[str] = set()",
+        "def set_owned_platform_keys(keys: Optional[Iterable[Any]]) -> None:",
+        "def _remember_runtime_platform_key(key: Any) -> None:",
+        "    payload.update({key: current_record[key] for key in current_record})",
+        "    {key: value for key, value in platforms.items()}",
+        '-    session_key = env("HERMES_SESSION_KEY", "") or os.environ.get(key, "")',
+        " MONKEY=1",
+        " keys = sorted(d)",
+    ):
+        assert redact_secret_values(line) == line, line
+
+
+def test_the_leaked_credential_forms_still_mask():
+    """t_9fc44c72's names are why the mask exists: no tightening may lose them."""
+    for name in ("LITELLM_API_KEY", "API_SERVER_KEY", "MATRIX_PASSWORD",
+                 "ACTUAL_SERVER_PASSWORD", "FIRECRAWL_API_KEY", "apiKey"):
+        for sep in ("=", ": "):
+            out = redact_secret_values(f"{name}{sep}{SECRET}")
+            assert SECRET not in out, out
+            assert "<REDACTED>" in out, out
+
+
+def test_prefixed_camel_case_and_bare_names_still_mask():
+    assert redact_secret_values(f"signing_key={SECRET}") == "signing_key=<REDACTED>"
+    assert redact_secret_values(f"private-key={SECRET}") == "private-key=<REDACTED>"
+    assert redact_secret_values(f"mySecret: {SECRET}") == "mySecret: <REDACTED>"
+
+
+def test_rejected_candidate_does_not_shadow_the_line():
+    """The first candidate on a line may be code; a real credential behind it
+    must still be masked (one match per line would have leaked it)."""
+    out = redact_secret_values(f"key=name, API_SERVER_KEY={SECRET}")
+    assert SECRET not in out, out
+    assert out.startswith("key=name, ")
+
+
+def test_quoted_python_value_is_still_a_literal():
+    """The code-shaped exemption is for UNQUOTED right-hand sides only."""
+    assert redact_secret_values('token="' + SECRET + '"') == 'token="<REDACTED>"'
+
