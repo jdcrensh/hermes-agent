@@ -313,6 +313,16 @@ def decompose_task(
     if task is None:
         return DecomposeOutcome(task_id, False, reason)
 
+    # A card parked on a human decision is not a planning problem: decomposing it
+    # mints runnable children for a question nobody has answered (books t_1731e343,
+    # 2026-11-30: 121 -> 4 residual in 44s). Refuse before the aux-LLM call and
+    # before any status flip. Keyed strictly on the block kind, never on text.
+    if task.block_kind == "needs_input":
+        logger.info(
+            "auto_decompose: skipping %s: block_kind=needs_input (waiting on human)", task_id,
+        )
+        return DecomposeOutcome(task_id, False, "block_kind=needs_input (waiting on human)")
+
     routing = _load_routing(root_assignee=task.assignee)
     raw, reason = _call_aux(
         "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
