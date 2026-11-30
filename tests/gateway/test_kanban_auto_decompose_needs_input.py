@@ -126,3 +126,85 @@ def test_plain_triage_card_still_decomposes(kanban_home):
 
     assert outcome.ok is True, outcome.reason
     assert outcome.child_ids, "a normal triage card still fans out"
+
+
+# ---------------------------------------------------------------------------
+# Narrowness: the refusal is keyed strictly on block_kind == "needs_input".
+# Every other triage card — including the technical block kinds that legitimately
+# land in triage, and a card with no block metadata at all — must decompose
+# exactly as before: children created, "decomposed" event on the root, root
+# flipped triage -> todo.  Drives the tick function directly (no sleeps).
+# ---------------------------------------------------------------------------
+
+
+def _plant_blocked_triage_card(block_kind: str, failure_error: str) -> str:
+    """A triage card carrying a *technical* block shape.
+
+    ``block_loop_detected`` moves a re-blocked card to ``triage`` while keeping
+    its typed block metadata; these are the scope-blocked shapes the guard must
+    not touch.  The metadata is written the narrow way, in the same row the
+    triage flip leaves behind.
+    """
+    tid = _plant_triage_card()
+    with kbc.connect() as conn:
+        conn.execute(
+            "UPDATE tasks SET block_kind = ?, last_failure_error = ? WHERE id = ?",
+            (block_kind, failure_error, tid),
+        )
+        conn.commit()
+    return tid
+
+
+def _run_tick_and_assert_fanout(tid: str, caplog) -> None:
+    """Drive one auto-decompose tick and assert the ordinary fan-out outcome."""
+    caplog.set_level(logging.INFO)
+    with patch.object(decomp, "_call_aux", return_value=(_FANOUT_REPLY, "")) as aux:
+        decomposed = asyncio.run(_to_thread_process_service(_dispatcher().auto_decompose_tick, 5))
+
+    assert decomposed == 1, "an ordinary triage card must still be decomposed"
+    assert aux.call_count == 1, "the aux-LLM planning call must still happen"
+
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        total_tasks = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+        child_ids = [
+            row[0] for row in conn.execute("SELECT id FROM tasks WHERE id != ?", (tid,))
+        ]
+        event_kinds = [
+            row[0] for row in conn.execute("SELECT kind FROM task_events WHERE task_id = ?", (tid,))
+        ]
+
+    assert child_ids and len(child_ids) == 1, "children must still be created"
+    assert total_tasks == 2, "exactly the root plus one child"
+    assert task is not None and task.status == "todo", "the root must still flip to todo"
+    assert event_kinds.count("decomposed") == 1, "the decomposed event must still be emitted"
+
+    skip_lines = [
+        rec.getMessage() for rec in caplog.records if "auto_decompose: skipping" in rec.getMessage()
+    ]
+    assert skip_lines == [], "the needs_input refusal must not fire for this card"
+
+
+def test_capability_blocked_card_still_decomposes_through_tick(kanban_home, caplog):
+    """A capability-blocked card is re-plannable, so the guard must not stop it."""
+    tid = _plant_blocked_triage_card(
+        "capability", "no profile has the credential this card needs"
+    )
+    _run_tick_and_assert_fanout(tid, caplog)
+
+
+def test_oversized_transient_card_still_decomposes_through_tick(kanban_home, caplog):
+    """The 'run got too big, re-plan it' shape is exactly what decompose is for."""
+    tid = _plant_blocked_triage_card(
+        "transient",
+        "Scope exceeded the run's iteration budget (90/90): the card is too large "
+        "for one run's turn budget — split it into smaller cards instead of "
+        "re-running the same scope.",
+    )
+    _run_tick_and_assert_fanout(tid, caplog)
+
+
+def test_unblocked_card_still_decomposes_through_tick(kanban_home, caplog):
+    """No block metadata at all: the guard is keyed on the value, not its presence."""
+    tid = _plant_triage_card()
+    _run_tick_and_assert_fanout(tid, caplog)
